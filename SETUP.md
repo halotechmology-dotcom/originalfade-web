@@ -18,18 +18,24 @@ Solo pueden entrar las cuentas que están en la lista de administradores. Si alg
 
 ---
 
-## 1 bis. Turnos: marcar horarios ocupados
+## 1 bis. Turnos
 
-El panel abre en la pestaña **Turnos**. Ahí marcás qué horarios ya están tomados, para que nadie más los pueda reservar desde la web.
+Los turnos **se confirman solos**: cuando un cliente reserva en la web, la base revisa que el horario siga libre, lo guarda y ese horario deja de ofrecerse al instante. No hay que contestar nada para confirmarlo.
 
-1. Elegí el **barbero** y el **día** (se muestran los próximos 7 días; los cerrados no se pueden elegir).
-2. Tocá un horario para marcarlo **Ocupado**. Tocalo de nuevo para dejarlo **Libre**. Se guarda solo y aparece "Horario ocupado ✓".
-3. Atajos: **Ocupar todo el día** (por ejemplo, si ese barbero no viene) y **Liberar todo el día**.
+El panel abre en la pestaña **Turnos**:
 
-Cómo lo usa la web:
-- Cada horario es un turno de 45 minutos (10:00, 10:45, 11:30…). Un horario ocupado no se ofrece para ese barbero.
-- Si el cliente elige "Me da igual", el horario se ofrece mientras algún barbero esté libre.
-- La web **no ocupa los horarios sola**: cuando confirmás un turno por WhatsApp, marcalo acá.
+1. **Calendario del mes**: cada día muestra cuántos turnos tiene. Con las flechas pasás de mes. El punto amarillo marca días con horarios bloqueados.
+2. Tocá un día para ver sus turnos: hora, cliente, servicio, barbero y de dónde vino (Web, WhatsApp o Panel). Tocando el teléfono se abre WhatsApp con ese cliente.
+3. **Cancelar**: libera el horario en la web. Acordate de avisarle al cliente.
+4. **Cargar turno**: para turnos que te piden por teléfono o en el local. Si marcás "Otro horario" podés cargarlo fuera de la grilla o del horario del local (igual nunca se pisa con otro turno).
+5. **Bloquear horarios**: para que la web no ofrezca un horario (el barbero no viene, almuerzo). Elegí el barbero y tocá los horarios. Los que ya tienen turno no se pueden bloquear: se liberan cancelando el turno.
+
+Reglas que aplica la web (no se pueden saltear):
+- Se reserva hasta **14 días** para adelante, en turnos que arrancan cada 45 minutos desde la apertura.
+- Un mismo teléfono puede tener como máximo **2 turnos** pendientes.
+- Si dos personas eligen el mismo horario al mismo tiempo, solo una lo consigue; a la otra la web le pide elegir otro.
+
+Si querés cambiar los 14 días, hay que cambiarlo en dos lugares: `DIAS_A_MOSTRAR` en `js/config.js` y `c_dias_max` en `supabase/turnos-automaticos.sql` (y volver a correr ese archivo en Supabase).
 
 ---
 
@@ -127,7 +133,7 @@ Abrilo con cualquier editor de texto. Ahí están, con comentarios:
 - **WHATSAPP**: número al que llegan turnos y pedidos (solo números, con 549: `5491158485270`).
 - **DIRECCION**, **EMAIL**, **INSTAGRAM_URL**, links de Google Maps y de reseñas.
 - **ENTREGAS**: las opciones del carrito (retiro en el local o envío a domicilio). El costo del envío no se carga: lo pasás por WhatsApp según el pedido y el destino.
-- **DIAS_A_MOSTRAR**: cuántos días para adelante se pueden reservar.
+- **DIAS_A_MOSTRAR**: cuántos días para adelante se pueden reservar (ver punto 1 bis).
 
 Después de cambiarlo, publicá (punto 9).
 

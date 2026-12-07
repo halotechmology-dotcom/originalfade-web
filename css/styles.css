@@ -904,6 +904,11 @@ html[data-menu-open] .mmenu li, html[data-menu-open] .mmenu__foot {
   overflow-wrap: anywhere;
 }
 .confirm .btn { margin-top: var(--s-1); }
+.confirm__list { display: grid; gap: 0.35rem; margin: 0; border-radius: 14px; white-space: normal; }
+.confirm__row { display: grid; grid-template-columns: 7.5rem 1fr; gap: var(--s-1); }
+.confirm__row dt { color: var(--texto-2); font-size: 14px; }
+.confirm__row dd { margin: 0; font-weight: 600; }
+@media (max-width: 420px) { .confirm__row { grid-template-columns: 1fr; gap: 0; } }
 .confirm__note { font-size: 14px; color: var(--texto-2); }
 .confirm__note strong { color: var(--sticker); font-weight: 600; }
 .booking__done { display: grid; gap: var(--s-3); justify-items: start; }

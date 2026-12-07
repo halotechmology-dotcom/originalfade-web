@@ -27,7 +27,7 @@ window.OF_CONFIG = Object.freeze({
   ZONA_HORARIA: 'America/Argentina/Buenos_Aires',
 
   /* --- Turnos ------------------------------------------------------------ */
-  DIAS_A_MOSTRAR: 7,        // cuántos días hacia adelante se pueden reservar
+  DIAS_A_MOSTRAR: 14,       // cuántos días hacia adelante se pueden reservar (igual que c_dias_max en supabase/turnos-automaticos.sql)
   INTERVALO_MIN: 45,        // cada cuántos minutos arranca un turno
 
   /* --- Entrega -----------------------------------------------------------

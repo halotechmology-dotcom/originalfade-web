@@ -25,7 +25,7 @@
      ------------------------------------------------------------------------ */
   const state = {
     services: [], barbers: [], week: null, products: [],
-    // Horarios ocupados que marca el panel: "barberoId|AAAA-MM-DD" → minutos de inicio de cada turno ocupado
+    // Horarios ocupados (turnos reservados + bloqueos del panel): "barberoId|AAAA-MM-DD" → [[inicio, fin] en minutos]
     blocked: {},
     // null = cargando · true = ok · false = error
     ok: { services: null, barbers: null, hours: null, products: null, blocked: null },
@@ -34,7 +34,7 @@
     cartNotice: '',
     zoneId: C.ENTREGAS[0].id,
     buyer: { name: '', address: '' },
-    bk: { step: 1, barberId: null, serviceId: null, date: null, time: null, name: '', phone: '', sent: false }
+    bk: { step: 1, barberId: null, serviceId: null, date: null, time: null, name: '', phone: '', sent: false, result: null, sending: false }
   };
 
   let sb = null;
@@ -61,10 +61,24 @@
     hours: function () {
       return sb.from('business_hours').select('day_of_week,open_time,close_time,closed').order('day_of_week', { ascending: true });
     },
-    blocked: function () {
+    /* Lo ocupado sale de dos lados: los bloqueos que marca el panel (45 min cada uno)
+       y los turnos ya reservados (busy_slots: solo horarios, sin datos de clientes) */
+    blocked: async function () {
       const days = nextDays();
-      return sb.from('blocked_slots').select('barber_id,day,start_time')
-        .gte('day', days[0].key).lte('day', days[days.length - 1].key);
+      const from = days[0].key, to = days[days.length - 1].key;
+      const res = await Promise.all([
+        sb.from('blocked_slots').select('barber_id,day,start_time').gte('day', from).lte('day', to),
+        sb.rpc('busy_slots', { p_from: from, p_to: to })
+      ]);
+      const error = res[0].error || res[1].error;
+      if (error) return { data: null, error: error };
+      const rows = (res[0].data || []).map(function (r) {
+        const m = OF.toMinutes(r.start_time);
+        return { barber_id: r.barber_id, day: r.day, start: m, end: m + C.INTERVALO_MIN };
+      }).concat((res[1].data || []).map(function (r) {
+        return { barber_id: r.barber_id, day: r.day, start: OF.toMinutes(r.start_time), end: OF.toMinutes(r.end_time) };
+      }));
+      return { data: rows, error: null };
     },
     products: function () {
       return sb.from('products').select('id,name,description,category,price,sizes,images,in_stock,sort_order,created_at')
@@ -253,21 +267,21 @@
   }
   function dayByKey(key) { return nextDays().find(function (d) { return d.key === key; }) || null; }
 
-  /* Filas de blocked_slots → { "barbero|día": [minutos] } */
+  /* Horarios ocupados → { "barbero|día": [[inicio, fin]] } */
   function groupBlocked(rows) {
     const out = {};
     rows.forEach(function (r) {
       const k = r.barber_id + '|' + r.day;
-      (out[k] = out[k] || []).push(OF.toMinutes(r.start_time));
+      (out[k] = out[k] || []).push([r.start, r.end]);
     });
     return out;
   }
 
-  /* ¿El barbero tiene algún bloque ocupado que se pise con [inicio, inicio + duración)? */
+  /* ¿El barbero tiene algo ocupado que se pise con [inicio, inicio + duración)? */
   function barberBusy(barberId, dayKey, start, duration) {
     const cells = state.blocked[barberId + '|' + dayKey];
     if (!cells) return false;
-    return cells.some(function (c) { return c < start + duration && c + C.INTERVALO_MIN > start; });
+    return cells.some(function (c) { return c[0] < start + duration && c[1] > start; });
   }
   function barberFree(barberId, dayKey, start, duration) {
     if (!barberId || barberId === 'any') {
@@ -320,6 +334,7 @@
   /* Si cambió el servicio o pasó la hora, invalida día/horario que ya no sirven */
   function sanitizeBooking() {
     const bk = state.bk, svc = bkService();
+    if (bk.sent) return; // ya reservado: su propio horario ahora figura ocupado
     if (bk.date && svc) {
       const slots = slotsFor(bk.date, svc);
       if (!slots.length) { bk.date = null; bk.time = null; }
@@ -364,7 +379,7 @@
   }
 
   function resetBooking() {
-    state.bk = { step: 1, barberId: null, serviceId: null, date: null, time: null, name: state.bk.name, phone: state.bk.phone, sent: false };
+    state.bk = { step: 1, barberId: null, serviceId: null, date: null, time: null, name: state.bk.name, phone: state.bk.phone, sent: false, result: null, sending: false };
     goStep(1);
   }
 
@@ -406,7 +421,7 @@
     section.dataset.step = String(bk.sent ? 6 : bk.step);
 
     renderSteps();
-    $('#booking-where').textContent = 'Paso ' + bk.step + ' de 6 · ' + STEPS[bk.step - 1];
+    $('#booking-where').textContent = bk.sent ? 'Listo · Turno confirmado' : 'Paso ' + bk.step + ' de 6 · ' + STEPS[bk.step - 1];
 
     const panel = bk.sent ? panelSent() : [panelBarber, panelService, panelDay, panelTime, panelData, panelConfirm][bk.step - 1]();
     mount(stage, panel);
@@ -424,7 +439,7 @@
       const top = stage.getBoundingClientRect().top;
       const navH = $('#nav').offsetHeight;
       if (top < navH + 8) window.scrollBy({ top: top - navH - 90, behavior: OF.reducedMotion.matches ? 'auto' : 'smooth' });
-      $('#bk-live').textContent = bk.sent ? 'Turno enviado por WhatsApp' : 'Paso ' + bk.step + ' de 6: ' + STEPS[bk.step - 1];
+      $('#bk-live').textContent = bk.sent ? 'Turno confirmado' : 'Paso ' + bk.step + ' de 6: ' + STEPS[bk.step - 1];
     }
   }
 
@@ -592,7 +607,7 @@
     });
 
     const first = days[0], last = days[days.length - 1];
-    const hint = 'Del ' + first.day + ' de ' + mesLargo(first.month) + ' al ' + last.day + ' de ' + mesLargo(last.month) + '. Los días tachados no hay turnos disponibles.';
+    const hint = 'Del ' + first.day + ' de ' + mesLargo(first.month) + ' al ' + last.day + ' de ' + mesLargo(last.month) + '. Los días tachados no tienen turnos libres.';
     return panelShell('¿Qué día venís?', hint, cal);
   }
 
@@ -681,29 +696,45 @@
     goStep(6);
   }
 
-  /* Paso final: se muestra el mensaje exacto que se va a mandar */
+  /* Paso final: resumen y confirmación (la base reserva solo si el horario sigue libre) */
   function panelConfirm() {
-    return panelShell('Revisá y confirmá', 'Este es el mensaje que se abre en WhatsApp. Si algo no está bien, volvé al paso que quieras.',
+    const bk = state.bk, svc = bkService(), day = dayByKey(bk.date);
+    const rows = [
+      ['Barbero', bkBarberName()],
+      ['Servicio', svc.name + ' · ' + svc.duration_min + ' min · ' + priceText(svc.price)],
+      ['Día', OF.capitalize(OF.DIAS[day.dow]) + ' ' + OF.ddmm(day.date)],
+      ['Hora', OF.fmtMinutes(bk.time)],
+      ['A nombre de', bk.name.trim() + ' · ' + bk.phone.trim()]
+    ];
+    return panelShell('Revisá y confirmá', 'Si algo no está bien, volvé al paso que quieras.',
       h('div', { class: 'confirm' },
-        h('p', { class: 'label', id: 'bk-msg-label', text: 'Tu mensaje' }),
-        h('p', { class: 'bubble', 'aria-labelledby': 'bk-msg-label', text: bookingMessage() }),
-        h('a', {
-          class: 'btn btn--lens btn--lg btn--block', href: waLink(bookingMessage()), target: '_blank', rel: 'noopener',
+        h('dl', { class: 'bubble confirm__list' }, rows.map(function (r) {
+          return h('div', { class: 'confirm__row' }, h('dt', { text: r[0] }), h('dd', { text: r[1] }));
+        })),
+        h('button', {
+          type: 'button', class: 'btn btn--lens btn--lg btn--block', id: 'bk-confirm',
+          disabled: bk.sending, 'aria-busy': String(bk.sending),
           onclick: onConfirmBooking
-        }, icon('wa'), 'Confirmar por WhatsApp'),
+        }, icon('check'), bk.sending ? 'Confirmando…' : 'Confirmar turno'),
         h('p', { class: 'confirm__note' },
-          h('strong', { text: 'Todavía no está reservado.' }),
-          ' El turno queda confirmado cuando la barbería te responde por WhatsApp.')
+          'El turno queda reservado al instante si el horario sigue libre. ',
+          'Si no podés venir, avisanos por WhatsApp.')
       )
     );
   }
 
   function panelSent() {
+    const r = state.bk.result || {};
+    const svc = bkService(), day = dayByKey(state.bk.date);
+    const dayText = day ? OF.capitalize(OF.DIAS[day.dow]) + ' ' + OF.ddmm(day.date) : '';
     const panel = h('div', { class: 'panel booking__done', role: 'group', 'aria-labelledby': 'bk-sent-title' },
-      h('h3', { class: 'panel__title', id: 'bk-sent-title', tabindex: '-1', text: 'Listo, mandá el mensaje' }),
-      h('p', { class: 'panel__hint', text: 'Se abrió WhatsApp con tu pedido de turno. Enviá el mensaje y esperá la respuesta: el turno queda confirmado cuando la barbería te contesta.' }),
+      h('h3', { class: 'panel__title', id: 'bk-sent-title', tabindex: '-1', text: '¡Listo, turno confirmado!' }),
+      h('p', { class: 'panel__hint', text:
+        dayText + ' a las ' + (r.start_time || OF.fmtMinutes(state.bk.time)) + ' con ' + (r.barber_name || bkBarberName()) +
+        ' · ' + (r.service_name || (svc ? svc.name : '')) + '. Te esperamos en ' + C.DIRECCION + '.' }),
+      h('p', { class: 'panel__hint', text: 'Si no podés venir, avisanos por WhatsApp así le damos el horario a otra persona.' }),
       h('div', { class: 'notice__actions' },
-        h('a', { class: 'btn btn--primary', href: waLink(bookingMessage()), target: '_blank', rel: 'noopener' }, icon('wa'), 'Abrir WhatsApp de nuevo'),
+        h('a', { class: 'btn btn--primary', href: waLink(bookingMessage()), target: '_blank', rel: 'noopener' }, icon('wa'), 'Escribirnos por WhatsApp'),
         h('button', { type: 'button', class: 'btn btn--ghost', onclick: resetBooking }, 'Reservar otro turno')
       )
     );
@@ -714,8 +745,8 @@
     const bk = state.bk, svc = bkService(), day = dayByKey(bk.date);
     if (!svc || !day || bk.time === null) return '';
     return [
-      'Hola ORIGINALFADE! Quiero reservar un turno 💈',
-      '• Barbero: ' + bkBarberName(),
+      bk.sent ? 'Hola ORIGINALFADE! Reservé un turno por la web 💈' : 'Hola ORIGINALFADE! Quiero reservar un turno 💈',
+      '• Barbero: ' + (bk.result && bk.result.barber_name ? bk.result.barber_name : bkBarberName()),
       '• Servicio: ' + svc.name + ' (' + svc.duration_min + ' min) — ' + priceText(svc.price),
       '• Día: ' + OF.capitalize(OF.DIAS[day.dow]) + ' ' + OF.ddmm(day.date),
       '• Hora: ' + OF.fmtMinutes(bk.time),
@@ -736,9 +767,9 @@
     ];
     let cta;
     if (bk.sent) {
-      cta = h('p', { class: 'ticket__note' }, h('strong', { text: 'Mensaje listo.' }), ' Esperá la respuesta de la barbería por WhatsApp.');
+      cta = h('p', { class: 'ticket__note' }, h('strong', { text: 'Turno confirmado.' }), ' Te esperamos.');
     } else {
-      cta = h('p', { class: 'ticket__note' }, 'Lo confirmás por WhatsApp. ', h('strong', { text: 'El turno queda confirmado cuando la barbería te responde.' }));
+      cta = h('p', { class: 'ticket__note' }, 'Elegí y confirmá. ', h('strong', { text: 'El turno queda reservado al instante.' }));
     }
 
     mount($('#ticket'),
@@ -760,23 +791,73 @@
     );
   }
 
-  function onConfirmBooking(e) {
-    // Revalida justo antes de abrir WhatsApp: si el horario ya pasó, vuelve al paso de la hora
-    const svc = bkService();
-    if (!svc || slotsFor(state.bk.date, svc).indexOf(state.bk.time) === -1) {
-      e.preventDefault();
-      state.bk.time = null;
+  const BOOK_ERRORS = {
+    ocupado: 'Ese horario se acaba de ocupar. Elegí otro.',
+    pasado: 'Ese horario ya pasó. Elegí otro.',
+    cerrado: 'Ese horario ya no está disponible. Elegí otro.',
+    horario: 'Ese horario ya no está disponible. Elegí otro.',
+    fuera_de_rango: 'Ese día ya no se puede reservar. Elegí otro.',
+    limite_telefono: 'Ya tenés 2 turnos reservados con ese teléfono. Para otro, escribinos por WhatsApp.',
+    nombre: 'Revisá tu nombre.',
+    telefono: 'Revisá tu teléfono.',
+    servicio: 'Ese servicio ya no está disponible. Elegí otro.',
+    barbero: 'Ese barbero ya no está disponible. Elegí otro.'
+  };
+
+  async function onConfirmBooking() {
+    const bk = state.bk, svc = bkService();
+    if (bk.sending) return;
+    // Revalida con lo que ya sabemos: si el horario pasó o se ocupó, vuelve al paso de la hora
+    if (!svc || slotsFor(bk.date, svc).indexOf(bk.time) === -1) {
+      bk.time = null;
       sanitizeBooking();
       OF.toast('Ese horario ya no está disponible. Elegí otro.', { tone: 'error' });
       goStep(firstPending());
       return;
     }
-    e.currentTarget.href = waLink(bookingMessage());
-    // Se redibuja después de que el navegador abra el link
-    setTimeout(function () {
-      state.bk.sent = true;
+
+    bk.sending = true;
+    renderBooking();
+    let res;
+    try {
+      if (!sb) throw new Error('Supabase no disponible');
+      const call = await OF.withTimeout(sb.rpc('book_slot', {
+        p_barber_id: bk.barberId === 'any' ? null : bk.barberId,
+        p_service_id: bk.serviceId,
+        p_day: bk.date,
+        p_start: OF.fmtMinutes(bk.time),
+        p_name: bk.name.trim(),
+        p_phone: bk.phone.replace(/[^0-9]/g, '')
+      }), 15000, 'timeout');
+      if (call.error) throw call.error;
+      res = call.data || {};
+    } catch (err) {
+      console.warn('[ORIGINALFADE] No se pudo reservar:', err && err.message ? err.message : err);
+      bk.sending = false;
+      renderBooking();
+      OF.toast('No pudimos confirmar el turno. Revisá la conexión y probá de nuevo.', { tone: 'error' });
+      return;
+    }
+    bk.sending = false;
+
+    if (res.ok) {
+      bk.result = res;
+      bk.sent = true;
       renderBooking({ animate: 1, focus: true });
-    }, 60);
+      if (sb) loadOne('blocked');
+      return;
+    }
+
+    const code = res.error || '';
+    OF.toast(BOOK_ERRORS[code] || 'No pudimos confirmar el turno. Probá de nuevo.', { tone: 'error' });
+    if (code === 'nombre' || code === 'telefono') { goStep(5); return; }
+    if (code === 'limite_telefono') { renderBooking(); return; }
+    if (code === 'servicio') { bk.serviceId = null; loadOne('services'); }
+    if (code === 'barbero') { bk.barberId = null; loadOne('barbers'); }
+    if (code === 'fuera_de_rango') bk.date = null;
+    bk.time = null;
+    if (sb) await loadOne('blocked');
+    goStep(firstPending());
   }
 
   function initBookingNav() {

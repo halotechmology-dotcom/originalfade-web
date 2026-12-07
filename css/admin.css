@@ -324,3 +324,56 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 @media (hover: hover) and (pointer: fine) { .a-slot:hover:not(:disabled):not([aria-pressed="true"]) { border-color: var(--sticker); } }
 @media (prefers-reduced-motion: reduce) { .a-slot { transition: none; } .a-slot:active:not(:disabled) { transform: none; } }
 .a-turnos__note { margin-top: var(--s-2); }
+
+/* ---------- Turnos: calendario del mes ---------- */
+.a-turnos { display: grid; gap: var(--s-5); }
+@media (min-width: 62rem) { .a-turnos { grid-template-columns: minmax(19rem, 25rem) minmax(0, 1fr); align-items: start; } .a-cal-box { position: sticky; top: 7.5rem; } }
+.a-cal-box { display: grid; gap: var(--s-2); padding: var(--s-3); background: var(--tinta-2); border: 1px solid var(--linea); border-radius: var(--r); }
+.a-cal__bar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-1); }
+.a-cal__title { display: grid; justify-items: center; font: 400 20px/1.1 var(--f-display); text-transform: uppercase; letter-spacing: var(--ls-title); color: var(--sticker); }
+.a-cal__title small { font: 600 12px/1.4 var(--f-body); letter-spacing: 0; text-transform: none; color: var(--texto-3); }
+.a-cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.a-cal__dow { text-align: center; font: 700 11px/1 var(--f-body); letter-spacing: 1px; text-transform: uppercase; color: var(--texto-3); padding-bottom: 4px; }
+.a-cal__day {
+  position: relative; aspect-ratio: 1; min-height: 2.75rem; display: grid; align-content: center; justify-items: center; gap: 1px;
+  border: 1.5px solid var(--linea); border-radius: var(--r-sm); background: var(--tinta-3); color: var(--texto); cursor: pointer;
+}
+.a-cal__num { font: 700 15px/1 var(--f-body); }
+.a-cal__count { min-width: 1.35rem; padding: 2px 5px; border-radius: 999px; background: var(--sticker); color: var(--tinta); font: 700 11px/1 var(--f-body); }
+.a-cal__count--none { background: none; color: var(--texto-3); font-weight: 400; min-height: 15px; }
+.a-cal__dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--aviso); }
+.a-cal__day[data-today] { border-color: var(--linea-2); }
+.a-cal__day[data-today] .a-cal__num { text-decoration: underline; text-underline-offset: 3px; }
+.a-cal__day[data-closed], .a-cal__day[data-past] { background: transparent; color: var(--texto-3); }
+.a-cal__day[aria-pressed="true"] { border-color: var(--sticker); box-shadow: inset 0 0 0 1px var(--sticker); background: var(--tinta-4); color: var(--sticker); }
+.a-cal__day:focus-visible { outline: 2px solid var(--lente); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .a-cal__day:hover { border-color: var(--linea-2); } }
+
+/* Turnos del día */
+.a-turnos__day { display: grid; gap: var(--s-3); min-width: 0; }
+.a-turnos__day .a-turnos__bar { margin-bottom: 0; }
+.a-turnos__sub { font: 700 var(--fs-block)/1.2 var(--f-body); color: var(--sticker); }
+.a-booking { grid-template-columns: 3.5rem minmax(0, 1fr) auto; align-items: start; }
+.a-booking__time { display: grid; gap: 2px; padding-top: 2px; }
+.a-booking__time strong { font: 700 17px/1 var(--f-body); color: var(--sticker); }
+.a-booking__time small { font-size: 12px; color: var(--texto-3); }
+.a-booking__name { font-weight: 600; overflow-wrap: anywhere; }
+.a-booking__phone { color: var(--texto); text-underline-offset: 3px; margin-right: var(--s-1); }
+.a-tag { display: inline-block; padding: 1px 7px; border: 1px solid var(--linea-2); border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--texto-2); vertical-align: 1px; }
+.a-empty--sm { padding: var(--s-4); }
+
+/* Cargar turno */
+.a-newbooking { max-width: none; padding: var(--s-3); border: 1.5px solid var(--linea-2); border-radius: var(--r); background: var(--tinta-2); gap: var(--s-3); }
+.a-newbooking .field[hidden] { display: none; }
+.a-check { display: flex; align-items: center; gap: var(--s-1); font-size: 0.9375rem; color: var(--texto-2); min-height: 2.75rem; cursor: pointer; }
+.a-check input { width: 1.15rem; height: 1.15rem; accent-color: var(--sticker); }
+.a-form__actions { display: flex; flex-wrap: wrap; gap: var(--s-1); }
+
+/* Bloquear horarios */
+.a-blocks { border: 1px solid var(--linea); border-radius: var(--r); background: var(--tinta-2); }
+.a-blocks__sum { display: grid; gap: 2px; padding: var(--s-3); cursor: pointer; font-weight: 700; color: var(--sticker); list-style-position: inside; }
+.a-blocks__sum small { font-weight: 400; font-size: 0.875rem; color: var(--texto-3); padding-left: 1.1rem; }
+.a-blocks__body { display: grid; gap: var(--s-3); padding: 0 var(--s-3) var(--s-3); }
+.a-blocks .a-slot-group { margin-bottom: 0; }
+.a-slot[data-booked] { opacity: 1; border-style: dashed; }
+.a-slot[data-booked] .a-slot__state { color: var(--aviso); }

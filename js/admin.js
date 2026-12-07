@@ -23,8 +23,8 @@
   const MAX_INPUT_BYTES = 30 * 1024 * 1024;   // fotos más pesadas ni se intentan
   const TABS = ['turnos', 'productos', 'servicios', 'barberos', 'horarios'];
   // Datos que necesita cada pestaña para mostrarse
-  const TAB_NEEDS = { turnos: ['blocked', 'hours', 'barbers'], productos: ['products'], servicios: ['services'], barberos: ['barbers'], horarios: ['hours'] };
-  const TABLE = { products: 'products', services: 'services', barbers: 'barbers', hours: 'business_hours', blocked: 'blocked_slots' };
+  const TAB_NEEDS = { turnos: ['bookings', 'blocked', 'hours', 'barbers', 'services'], productos: ['products'], servicios: ['services'], barberos: ['barbers'], horarios: ['hours'] };
+  const TABLE = { products: 'products', services: 'services', barbers: 'barbers', hours: 'business_hours', blocked: 'blocked_slots', bookings: 'bookings' };
   const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];    // lunes primero
 
   let sb = null;
@@ -32,9 +32,10 @@
   const A = {
     user: null,
     tab: 'productos',
-    data: { products: [], services: [], barbers: [], hours: [], blocked: [] },
-    loaded: { products: null, services: null, barbers: null, hours: null, blocked: null }, // null | 'loading' | 'ok' | 'error'
-    turnos: { barberId: null, dayKey: null },
+    data: { products: [], services: [], barbers: [], hours: [], blocked: [], bookings: [] },
+    loaded: { products: null, services: null, barbers: null, hours: null, blocked: null, bookings: null }, // null | 'loading' | 'ok' | 'error'
+    turnos: { barberId: null, dayKey: null, month: null, adding: false, draft: null, blocksOpen: false },
+    live: null,
     errors: {},
     mode: 'list',      // 'list' | 'form'
     form: null,        // borrador del formulario abierto
@@ -256,6 +257,7 @@
     const fromHash = location.hash.slice(1);
     selectTab(TABS.indexOf(fromHash) !== -1 ? fromHash : 'turnos', { force: true, focus: false });
     loadAll();
+    watchBookings();
   }
 
   function initPassToggles() {
@@ -429,7 +431,13 @@
     barbers: function () { return sb.from('barbers').select('*').order('sort_order', { ascending: true }).order('name', { ascending: true }); },
     hours: function () { return sb.from('business_hours').select('*').order('day_of_week', { ascending: true }); },
     blocked: function () {
-      return sb.from('blocked_slots').select('*').gte('day', OF.arNow().key)
+      const r = monthRange(turnosMonth());
+      return sb.from('blocked_slots').select('*').gte('day', r.from).lte('day', r.to)
+        .order('day', { ascending: true }).order('start_time', { ascending: true });
+    },
+    bookings: function () {
+      const r = monthRange(turnosMonth());
+      return sb.from('bookings').select('*').gte('day', r.from).lte('day', r.to)
         .order('day', { ascending: true }).order('start_time', { ascending: true });
     }
   };
@@ -1193,18 +1201,31 @@
   }
 
   /* ========================================================================
-     8. Turnos: horarios ocupados por barbero
-     Cada turno (INTERVALO_MIN) se puede marcar como ocupado. La web no ofrece
-     los horarios que se pisan con un bloque ocupado de ese barbero.
+     8. Turnos: calendario del mes, turnos del día y horarios bloqueados
+     - Los turnos (bookings) los reserva la web sola si el horario está libre,
+       o los carga el dueño desde acá ("Cargar turno").
+     - Los bloqueos (blocked_slots) son horarios que la web no ofrece:
+       el barbero no viene, un almuerzo, un turno dado por fuera.
      ======================================================================== */
   const SLOT_MIN = C.INTERVALO_MIN;
   const pendingCells = new Set();
+  const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+  const ORIGEN = { web: 'Web', whatsapp: 'WhatsApp', admin: 'Panel' };
 
-  function turnosDays() {
-    const now = OF.arNow();
-    const out = [];
-    for (let i = 0; i < C.DIAS_A_MOSTRAR; i++) out.push(OF.addDays(now.date, i));
-    return out;
+  /* Mes visible: { y, m } con m de 0 a 11 */
+  function turnosMonth() {
+    const T = A.turnos;
+    if (!T.month) { const now = OF.arNow(); T.month = { y: now.y, m: now.m - 1 }; }
+    return T.month;
+  }
+  function monthRange(mo) {
+    const first = new Date(Date.UTC(mo.y, mo.m, 1, 12));
+    const last = new Date(Date.UTC(mo.y, mo.m + 1, 0, 12));
+    return { first: first, last: last, from: OF.addDays(first, 0).key, to: OF.addDays(last, 0).key };
+  }
+  function dayInfo(key) {
+    const p = key.split('-');
+    return OF.addDays(new Date(Date.UTC(+p[0], +p[1] - 1, +p[2], 12)), 0);
   }
   function openHours(dow) {
     const r = A.data.hours.find(function (x) { return x.day_of_week === dow; });
@@ -1223,115 +1244,323 @@
   function rowAt(barberId, dayKey, m) {
     return A.data.blocked.find(function (r) { return r.barber_id === barberId && r.day === dayKey && OF.toMinutes(hhmm(r.start_time)) === m; });
   }
+  function bookingsOf(dayKey, barberId) {
+    return A.data.bookings.filter(function (b) {
+      return b.status === 'confirmed' && b.day === dayKey && (!barberId || b.barber_id === barberId);
+    }).sort(function (a, b) { return a.start_time < b.start_time ? -1 : 1; });
+  }
+  /* El turno reservado que cae en ese bloque de 45 min, si hay */
+  function bookingAt(barberId, dayKey, m) {
+    return bookingsOf(dayKey, barberId).find(function (b) {
+      return OF.toMinutes(hhmm(b.start_time)) < m + SLOT_MIN && OF.toMinutes(hhmm(b.end_time)) > m;
+    });
+  }
+  function isPast(dayKey, m) {
+    const now = OF.arNow();
+    return dayKey < now.key || (dayKey === now.key && m <= now.minutes);
+  }
   function cellPast(day, m) {
     const now = OF.arNow();
-    return day.key === now.key && m + SLOT_MIN <= now.minutes;
+    return day.key < now.key || (day.key === now.key && m + SLOT_MIN <= now.minutes);
+  }
+  function barberName(id) {
+    const b = A.data.barbers.find(function (x) { return x.id === id; });
+    return b ? b.name : 'Barbero';
+  }
+  function phoneLink(phone) {
+    let n = String(phone || '').replace(/[^0-9]/g, '');
+    if (n.indexOf('54') !== 0) n = '549' + n.replace(/^0/, '');
+    return n;
+  }
+
+  function changeMonth(delta) {
+    const mo = turnosMonth();
+    const d = new Date(Date.UTC(mo.y, mo.m + delta, 1, 12));
+    A.turnos.month = { y: d.getUTCFullYear(), m: d.getUTCMonth() };
+    const r = monthRange(A.turnos.month);
+    const now = OF.arNow();
+    A.turnos.dayKey = (now.key >= r.from && now.key <= r.to) ? now.key : r.from;
+    A.turnos.adding = false;
+    load('bookings');
+    load('blocked');
   }
 
   function turnosView(focusSel) {
     const panel = $('#panel');
     const T = A.turnos;
+    const mo = turnosMonth();
+    const range = monthRange(mo);
+    const now = OF.arNow();
     const barbers = A.data.barbers.filter(function (b) { return b.active; });
-    const days = turnosDays();
-    if (!barbers.some(function (b) { return b.id === T.barberId; })) T.barberId = barbers.length ? barbers[0].id : null;
-    if (!days.some(function (d) { return d.key === T.dayKey; })) {
-      const firstOpen = days.find(function (d) { return openHours(d.dow); });
-      T.dayKey = (firstOpen || days[0]).key;
+    if (!T.dayKey || T.dayKey < range.from || T.dayKey > range.to) {
+      T.dayKey = (now.key >= range.from && now.key <= range.to) ? now.key : range.from;
     }
+    if (!barbers.some(function (b) { return b.id === T.barberId; })) T.barberId = barbers.length ? barbers[0].id : null;
 
-    const head = h('div', { class: 'a-head' }, h('h2', { class: 'a-head__title', tabindex: '-1', text: 'Turnos' }));
-    const intro = h('p', { class: 'a-muted a-turnos__intro', text: 'Tocá un horario para marcarlo como ocupado: la web deja de ofrecerlo. Tocalo de nuevo para liberarlo.' });
+    const head = h('div', { class: 'a-head' },
+      h('h2', { class: 'a-head__title', tabindex: '-1', text: 'Turnos' }),
+      h('button', {
+        type: 'button', class: 'btn btn--lens', disabled: !barbers.length,
+        onclick: function () { T.adding = true; turnosView('#nb-time'); }
+      }, icon('plus'), 'Cargar turno'));
+
     if (!barbers.length) {
-      mount(panel, head, intro, h('div', { class: 'a-empty' }, h('p', { text: 'No hay barberos activos. Cargá o activá uno en la pestaña Barberos.' })));
+      mount(panel, head, h('div', { class: 'a-empty' }, h('p', { text: 'No hay barberos activos. Cargá o activá uno en la pestaña Barberos.' })));
       return;
     }
-    const barber = barbers.find(function (b) { return b.id === T.barberId; });
-    const day = days.find(function (d) { return d.key === T.dayKey; });
-    const hrs = openHours(day.dow);
 
-    /* Barbero */
-    const barberBar = h('div', { class: 'a-seg', role: 'group', 'aria-label': 'Barbero' }, barbers.map(function (b) {
-      return h('button', {
-        type: 'button', class: 'a-seg__btn', 'aria-pressed': String(b.id === T.barberId),
-        onclick: function () { T.barberId = b.id; turnosView('.a-seg__btn[aria-pressed="true"]'); }
-      }, b.name);
-    }));
-
-    /* Días */
-    const dayBar = h('div', { class: 'a-days', role: 'group', 'aria-label': 'Día' }, days.map(function (d, i) {
-      const dh = openHours(d.dow);
-      const n = dh ? blockedRows(T.barberId, d.key).length : 0;
-      const full = dh && n >= cellsOf(dh).length;
-      const top = i === 0 ? 'Hoy' : i === 1 ? 'Mañana' : OF.capitalize(OF.DIAS_CORTOS[d.dow]);
-      const info = !dh ? 'Cerrado' : full ? 'Lleno' : n ? n + ' ocup.' : 'Libre';
-      const spoken = !dh ? 'cerrado' : full ? 'todo ocupado' : n ? n + (n === 1 ? ' horario ocupado' : ' horarios ocupados') : 'todo libre';
-      return h('button', {
-        type: 'button', class: 'a-day', 'data-key': d.key, 'aria-pressed': String(d.key === T.dayKey), disabled: !dh,
-        'aria-label': OF.capitalize(OF.DIAS[d.dow]) + ' ' + d.day + '/' + (d.month + 1) + ', ' + spoken,
-        onclick: function () { T.dayKey = d.key; turnosView('.a-day[aria-pressed="true"]'); }
+    /* ---- Calendario del mes ---- */
+    const cal = h('div', { class: 'a-cal', role: 'group', 'aria-label': 'Días de ' + MESES[mo.m] });
+    ['lun', 'mar', 'mié', 'jue', 'vie', 'sáb', 'dom'].forEach(function (d) {
+      cal.append(h('span', { class: 'a-cal__dow', 'aria-hidden': 'true', text: d }));
+    });
+    const lead = (range.first.getUTCDay() + 6) % 7;
+    for (let i = 0; i < lead; i++) cal.append(h('span', { class: 'a-cal__blank', 'aria-hidden': 'true' }));
+    const nDays = range.last.getUTCDate();
+    for (let i = 0; i < nDays; i++) {
+      const d = OF.addDays(range.first, i);
+      const open = !!openHours(d.dow);
+      const n = bookingsOf(d.key).length;
+      const blocks = A.data.blocked.some(function (r) { return r.day === d.key; });
+      const spoken = OF.capitalize(OF.DIAS[d.dow]) + ' ' + d.day + ', ' +
+        (n ? n + (n === 1 ? ' turno' : ' turnos') : (open ? 'sin turnos' : 'cerrado')) +
+        (blocks ? ', con horarios bloqueados' : '') + (d.key === now.key ? ' (hoy)' : '');
+      cal.append(h('button', {
+        type: 'button', class: 'a-cal__day', 'data-key': d.key,
+        'data-today': d.key === now.key ? '' : null,
+        'data-past': d.key < now.key ? '' : null,
+        'data-closed': open ? null : '',
+        'aria-pressed': String(d.key === T.dayKey), 'aria-label': spoken,
+        onclick: function () { T.dayKey = d.key; T.adding = false; turnosView('.a-cal__day[data-key="' + d.key + '"]'); }
       },
-        h('span', { class: 'a-day__dow', text: top }),
-        h('span', { class: 'a-day__num', text: String(d.day) }),
-        h('span', { class: 'a-day__info', 'data-busy': n ? '' : null, text: info })
-      );
-    }));
+        h('span', { class: 'a-cal__num', text: String(d.day) }),
+        n ? h('span', { class: 'a-cal__count', text: String(n) }) : h('span', { class: 'a-cal__count a-cal__count--none', text: open ? '' : 'cerr.' }),
+        blocks ? h('span', { class: 'a-cal__dot', 'aria-hidden': 'true' }) : null
+      ));
+    }
+    const monthTotal = A.data.bookings.filter(function (b) { return b.status === 'confirmed'; }).length;
+    const calBox = h('div', { class: 'a-cal-box' },
+      h('div', { class: 'a-cal__bar' },
+        h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Mes anterior', onclick: function () { changeMonth(-1); } }, icon('chev-l')),
+        h('p', { class: 'a-cal__title', 'aria-live': 'polite' }, MESES[mo.m] + ' ' + mo.y,
+          h('small', { text: monthTotal ? monthTotal + (monthTotal === 1 ? ' turno' : ' turnos') : 'Sin turnos' })),
+        h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Mes siguiente', onclick: function () { changeMonth(1); } }, icon('chev-r'))),
+      cal,
+      h('p', { class: 'a-hint', text: 'El número es la cantidad de turnos. El punto marca días con horarios bloqueados.' }));
 
-    /* Horarios del día elegido */
-    let body;
-    if (!hrs) {
-      body = h('div', { class: 'a-empty' }, h('p', { text: 'Ese día la barbería está cerrada. Lo cambiás en la pestaña Horarios.' }));
-    } else {
-      const cells = cellsOf(hrs);
-      const live = cells.filter(function (m) { return !cellPast(day, m); });
-      const nBusy = live.filter(function (m) { return rowAt(T.barberId, day.key, m); }).length;
-      const groups = [
-        { name: 'Mañana', test: function (m) { return m < 12 * 60; } },
-        { name: 'Tarde', test: function (m) { return m >= 12 * 60 && m < 18 * 60; } },
-        { name: 'Noche', test: function (m) { return m >= 18 * 60; } }
-      ];
-      const title = OF.capitalize(OF.DIAS[day.dow]) + ' ' + OF.ddmm(day.date) + ' · ' + barber.name;
-      body = h('div', { class: 'a-turnos__day' },
-        h('div', { class: 'a-turnos__bar' },
-          h('div', null,
-            h('h3', { class: 'a-turnos__title', text: title }),
-            h('p', { class: 'a-hint', role: 'status', text: live.length ? nBusy + (nBusy === 1 ? ' ocupado' : ' ocupados') + ' · ' + (live.length - nBusy) + (live.length - nBusy === 1 ? ' libre' : ' libres') : 'Ya pasaron todos los horarios de hoy.' })
-          ),
-          h('div', { class: 'a-turnos__bulk' },
-            h('button', { type: 'button', class: 'btn btn--ghost btn--sm', disabled: nBusy === live.length, onclick: function () { occupyAll(day, cells); } }, 'Ocupar todo el día'),
-            h('button', { type: 'button', class: 'btn btn--ghost btn--sm', disabled: blockedRows(T.barberId, day.key).length === 0, onclick: function () { freeAll(day, barber); } }, 'Liberar todo el día'))
-        ),
+    /* ---- Día elegido ---- */
+    const day = dayInfo(T.dayKey);
+    const hrs = openHours(day.dow);
+    const list = bookingsOf(day.key);
+    const dayTitle = OF.capitalize(OF.DIAS[day.dow]) + ' ' + OF.ddmm(day.date);
+
+    const dayBox = h('div', { class: 'a-turnos__day' },
+      h('div', { class: 'a-turnos__bar' },
+        h('div', null,
+          h('h3', { class: 'a-turnos__title', text: dayTitle }),
+          h('p', { class: 'a-hint', role: 'status', text: (list.length ? list.length + (list.length === 1 ? ' turno' : ' turnos') : 'Sin turnos') + (hrs ? '' : ' · cerrado') }))),
+      T.adding ? newBookingForm(day, barbers) : null,
+      list.length
+        ? h('ul', { class: 'a-list a-bookings' }, list.map(function (b) { return bookingRow(b); }))
+        : h('div', { class: 'a-empty a-empty--sm' }, h('p', { text: hrs ? 'Todavía no hay turnos este día.' : 'La barbería está cerrada este día.' })),
+      blockSection(day, hrs, barbers));
+
+    mount(panel, head, h('div', { class: 'a-turnos' }, calBox, dayBox));
+    if (focusSel) { const el = $(focusSel, panel); if (el) el.focus({ preventScroll: true }); }
+  }
+
+  function bookingRow(b) {
+    const start = hhmm(b.start_time), end = hhmm(b.end_time);
+    const future = !isPast(b.day, OF.toMinutes(start));
+    const d = dayInfo(b.day);
+    const msg = 'Hola ' + b.client_name + '! Te escribimos de ' + C.NOMBRE + ' por tu turno del ' +
+      OF.DIAS[d.dow] + ' ' + OF.ddmm(d.date) + ' a las ' + start + ' (' + b.service_name + ').';
+    return h('li', { class: 'a-row a-booking' },
+      h('span', { class: 'a-booking__time' }, h('strong', { text: start }), h('small', { text: end })),
+      h('div', { class: 'a-row__main' },
+        h('span', { class: 'a-booking__name', text: b.client_name }),
+        h('span', { class: 'a-row__meta', text: b.service_name + ' · ' + barberName(b.barber_id) }),
+        h('span', { class: 'a-row__meta' },
+          h('a', { class: 'a-booking__phone', href: 'https://wa.me/' + phoneLink(b.client_phone) + '?text=' + encodeURIComponent(msg), target: '_blank', rel: 'noopener', text: b.client_phone }),
+          h('span', { class: 'a-tag', text: ORIGEN[b.source] || b.source })),
+        b.note ? h('span', { class: 'a-row__meta', text: b.note }) : null),
+      h('div', { class: 'a-row__actions' },
+        future ? h('button', { type: 'button', class: 'btn btn--ghost btn--sm', onclick: function () { cancelBooking(b); } }, 'Cancelar') : null));
+  }
+
+  async function cancelBooking(b) {
+    const d = dayInfo(b.day);
+    const ok = await confirmDialog({
+      title: '¿Cancelar el turno de ' + b.client_name + '?',
+      text: OF.capitalize(OF.DIAS[d.dow]) + ' ' + OF.ddmm(d.date) + ' a las ' + hhmm(b.start_time) + '. El horario vuelve a quedar libre en la web. Acordate de avisarle por WhatsApp.',
+      ok: 'Cancelar turno'
+    });
+    if (!ok) return;
+    status.saving();
+    const res = await sb.from('bookings').update({ status: 'cancelled', cancelled_at: new Date().toISOString() }).eq('id', b.id);
+    if (res.error) { status.error('No se canceló. ' + errMsg(res.error)); await load('bookings'); return; }
+    b.status = 'cancelled';
+    turnosView();
+    status.ok('Turno cancelado ✓');
+  }
+
+  /* ---- Cargar un turno a mano (teléfono, mostrador) ---- */
+  function newBookingForm(day, barbers) {
+    const T = A.turnos;
+    const f = T.draft = T.draft && T.draft.day === day.key ? T.draft : {
+      day: day.key, barberId: T.barberId, serviceId: (A.data.services.find(function (s) { return s.active; }) || {}).id || '',
+      time: '', other: false, otherTime: '', name: '', phone: '', note: ''
+    };
+    const services = A.data.services.filter(function (s) { return s.active; });
+    const err = h('p', { class: 'a-form-error', role: 'alert' });
+
+    const freeTimes = function () {
+      const hrs = openHours(day.dow);
+      const svc = services.find(function (s) { return s.id === f.serviceId; });
+      if (!hrs || !svc) return [];
+      const dur = Number(svc.duration_min) || SLOT_MIN;
+      const out = [];
+      for (let m = hrs.open; m + dur <= hrs.close; m += SLOT_MIN) {
+        if (isPast(day.key, m)) continue;
+        let busy = blockedRows(f.barberId, day.key).some(function (r) {
+          const s = OF.toMinutes(hhmm(r.start_time));
+          return s < m + dur && s + SLOT_MIN > m;
+        });
+        if (!busy) busy = bookingsOf(day.key, f.barberId).some(function (b) {
+          return OF.toMinutes(hhmm(b.start_time)) < m + dur && OF.toMinutes(hhmm(b.end_time)) > m;
+        });
+        if (!busy) out.push(m);
+      }
+      return out;
+    };
+
+    const timeSel = h('select', { class: 'input', id: 'nb-time', onchange: function (e) { f.time = e.target.value; } });
+    const otherField = h('div', { class: 'field' },
+      h('label', { class: 'field__label', for: 'nb-other' }, 'Hora'),
+      h('input', { class: 'input', id: 'nb-other', type: 'time', step: '300', value: f.otherTime, oninput: function (e) { f.otherTime = e.target.value; } }),
+      h('p', { class: 'a-hint', text: 'Para un turno fuera de la grilla o del horario del local. Igual no se puede pisar con otro turno.' }));
+    const drawTimes = function () {
+      const times = freeTimes();
+      if (f.time && times.indexOf(OF.toMinutes(f.time)) === -1) f.time = '';
+      mount(timeSel, times.length
+        ? [h('option', { value: '', text: 'Elegí la hora' })].concat(times.map(function (m) {
+            const v = OF.fmtMinutes(m);
+            return h('option', { value: v, text: v, selected: f.time === v });
+          }))
+        : h('option', { value: '', text: 'No quedan horarios libres' }));
+      timeSel.parentNode && (timeSel.parentNode.hidden = f.other);
+      otherField.hidden = !f.other;
+    };
+
+    const form = h('form', {
+      class: 'a-form a-newbooking', novalidate: true,
+      onsubmit: async function (e) {
+        e.preventDefault();
+        const time = f.other ? f.otherTime : f.time;
+        if (!time) { setMsg(err, 'Elegí la hora.'); return; }
+        if (f.name.trim().length < 2) { setMsg(err, 'Escribí el nombre del cliente.'); return; }
+        if (f.phone.replace(/[^0-9]/g, '').length < 8) { setMsg(err, 'Escribí un teléfono válido.'); return; }
+        const btn = $('button[type="submit"]', form);
+        busy(btn, true, 'Guardando…');
+        let res;
+        try {
+          res = await OF.withTimeout(sb.rpc('admin_book_slot', {
+            p_barber_id: f.barberId, p_service_id: f.serviceId, p_day: day.key, p_start: time,
+            p_name: f.name.trim(), p_phone: f.phone.replace(/[^0-9]/g, ''), p_note: f.note.trim() || null,
+            p_respect_hours: !f.other
+          }), 15000, 'timeout');
+        } catch (x) { res = { error: x }; }
+        busy(btn, false);
+        if (res.error) { setMsg(err, 'No se guardó. ' + errMsg(res.error)); return; }
+        const out = res.data || {};
+        if (!out.ok) {
+          const msgs = {
+            ocupado: 'Ese horario se pisa con otro turno o con un horario bloqueado.',
+            pasado: 'Ese horario ya pasó.', cerrado: 'Está fuera del horario del local. Usá "Otro horario".',
+            horario: 'Esa hora no está en la grilla. Usá "Otro horario".', permiso: 'Tu cuenta no tiene permisos.',
+            telefono: 'Revisá el teléfono.', nombre: 'Revisá el nombre.', servicio: 'Elegí un servicio activo.', barbero: 'Elegí un barbero activo.'
+          };
+          setMsg(err, msgs[out.error] || 'No se pudo cargar el turno.');
+          if (out.error === 'ocupado') { await load('bookings'); }
+          return;
+        }
+        T.adding = false; T.draft = null;
+        await load('bookings');
+        status.ok('Turno cargado ✓');
+      }
+    },
+      h('h4', { class: 'a-turnos__sub', text: 'Cargar turno' }),
+      h('div', { class: 'a-form__grid a-form__grid--2' },
+        field('Barbero', h('select', { class: 'input', id: 'nb-barber', onchange: function (e) { f.barberId = e.target.value; drawTimes(); } },
+          barbers.map(function (b) { return h('option', { value: b.id, text: b.name, selected: b.id === f.barberId }); }))),
+        field('Servicio', h('select', { class: 'input', id: 'nb-service', onchange: function (e) { f.serviceId = e.target.value; drawTimes(); } },
+          services.map(function (s) { return h('option', { value: s.id, text: s.name + ' · ' + s.duration_min + ' min', selected: s.id === f.serviceId }); }))),
+        field('Hora', timeSel),
+        otherField,
+        field('Nombre', h('input', { class: 'input', id: 'nb-name', autocomplete: 'off', maxlength: '60', value: f.name, oninput: function (e) { f.name = e.target.value; } })),
+        field('Teléfono', h('input', { class: 'input', id: 'nb-phone', type: 'tel', inputmode: 'tel', autocomplete: 'off', value: f.phone, oninput: function (e) { f.phone = e.target.value; } })),
+        field('Nota', h('input', { class: 'input', id: 'nb-note', maxlength: '300', value: f.note, oninput: function (e) { f.note = e.target.value; } }), { optional: true })),
+      h('label', { class: 'a-check' },
+        h('input', { type: 'checkbox', checked: f.other, onchange: function (e) { f.other = e.target.checked; drawTimes(); } }),
+        ' Otro horario (fuera de la grilla o del horario del local)'),
+      err,
+      h('div', { class: 'a-form__actions' },
+        h('button', { type: 'submit', class: 'btn btn--lens' }, icon('check'), 'Guardar turno'),
+        h('button', { type: 'button', class: 'btn btn--ghost', onclick: function () { T.adding = false; T.draft = null; turnosView(); } }, 'Cancelar')));
+    drawTimes();
+    return form;
+  }
+
+  /* ---- Bloquear horarios (lo que la web no ofrece) ---- */
+  function blockSection(day, hrs, barbers) {
+    const T = A.turnos;
+    if (!hrs) return null;
+    if (day.key < OF.arNow().key) return null;
+    const barber = barbers.find(function (b) { return b.id === T.barberId; });
+    const cells = cellsOf(hrs);
+    const groups = [
+      { name: 'Mañana', test: function (m) { return m < 12 * 60; } },
+      { name: 'Tarde', test: function (m) { return m >= 12 * 60 && m < 18 * 60; } },
+      { name: 'Noche', test: function (m) { return m >= 18 * 60; } }
+    ];
+    const live = cells.filter(function (m) { return !cellPast(day, m) && !bookingAt(T.barberId, day.key, m); });
+    const nBlocked = live.filter(function (m) { return rowAt(T.barberId, day.key, m); }).length;
+
+    return h('details', { class: 'a-blocks', open: T.blocksOpen ? true : null, ontoggle: function (e) { T.blocksOpen = e.currentTarget.open; } },
+      h('summary', { class: 'a-blocks__sum' }, 'Bloquear horarios', h('small', { text: 'Para que la web no los ofrezca: el barbero no viene, almuerzo, etc.' })),
+      h('div', { class: 'a-blocks__body' },
+        h('div', { class: 'a-seg', role: 'group', 'aria-label': 'Barbero' }, barbers.map(function (b) {
+          return h('button', {
+            type: 'button', class: 'a-seg__btn', 'aria-pressed': String(b.id === T.barberId),
+            onclick: function () { T.barberId = b.id; turnosView('.a-seg__btn[aria-pressed="true"]'); }
+          }, b.name);
+        })),
+        h('div', { class: 'a-turnos__bulk' },
+          h('button', { type: 'button', class: 'btn btn--ghost btn--sm', disabled: nBlocked === live.length, onclick: function () { occupyAll(day, cells); } }, 'Bloquear todo el día'),
+          h('button', { type: 'button', class: 'btn btn--ghost btn--sm', disabled: blockedRows(T.barberId, day.key).length === 0, onclick: function () { freeAll(day, barber); } }, 'Liberar todo el día')),
         groups.map(function (g) {
           const list = cells.filter(g.test);
           if (!list.length) return null;
           return h('div', { class: 'a-slot-group', role: 'group', 'aria-label': g.name },
             h('p', { class: 'field__label', text: g.name }),
             h('div', { class: 'a-slots' }, list.map(function (m) {
-              const busy = !!rowAt(T.barberId, day.key, m);
+              const booked = bookingAt(T.barberId, day.key, m);
+              const blocked = !!rowAt(T.barberId, day.key, m);
               const past = cellPast(day, m);
+              const state = past ? 'Pasó' : booked ? 'Turno' : blocked ? 'Bloqueado' : 'Libre';
               return h('button', {
-                type: 'button', class: 'a-slot', 'data-min': String(m), 'aria-pressed': String(busy), disabled: past,
-                'aria-label': OF.fmtMinutes(m) + (past ? ', ya pasó' : busy ? ', ocupado' : ', libre'),
+                type: 'button', class: 'a-slot', 'data-min': String(m), 'aria-pressed': String(blocked),
+                'data-booked': booked ? '' : null, disabled: past || !!booked,
+                'aria-label': OF.fmtMinutes(m) + ', ' + (booked ? 'turno de ' + booked.client_name : state.toLowerCase()),
                 onclick: function () { toggleCell(day.key, m); }
               },
                 h('span', { class: 'a-slot__time', text: OF.fmtMinutes(m) }),
-                h('span', { class: 'a-slot__state', text: past ? 'Pasó' : busy ? 'Ocupado' : 'Libre' })
+                h('span', { class: 'a-slot__state', text: state })
               );
             }))
           );
         }),
-        h('p', { class: 'a-hint a-turnos__note', text: 'Cada horario es un turno de ' + C.INTERVALO_MIN + ' minutos. Cuando confirmes un turno por WhatsApp, marcalo acá.' })
-      );
-    }
-
-    mount(panel, head, intro,
-      h('div', { class: 'a-turnos__pick' },
-        h('div', { class: 'field' }, h('span', { class: 'field__label', text: 'Barbero' }), barberBar),
-        h('div', { class: 'field' }, h('span', { class: 'field__label', text: 'Día' }), dayBar)),
-      body);
-
-    const sel = $('.a-day[aria-pressed="true"]', panel);
-    if (sel) sel.parentNode.scrollLeft = Math.max(0, sel.offsetLeft - sel.parentNode.clientWidth / 2 + sel.offsetWidth / 2);
-    if (focusSel) { const el = $(focusSel, panel); if (el) el.focus({ preventScroll: true }); }
+        h('p', { class: 'a-hint a-turnos__note', text: 'Cada bloque es de ' + SLOT_MIN + ' minutos. Los horarios con turno se liberan cancelando el turno.' })));
   }
 
   async function toggleCell(dayKey, m) {
@@ -1365,12 +1594,12 @@
       await load('blocked');
       return;
     }
-    status.ok(existing ? 'Horario liberado ✓' : 'Horario ocupado ✓');
+    status.ok(existing ? 'Horario liberado ✓' : 'Horario bloqueado ✓');
   }
 
   async function occupyAll(day, cells) {
     const barberId = A.turnos.barberId;
-    const rows = cells.filter(function (m) { return !cellPast(day, m) && !rowAt(barberId, day.key, m); })
+    const rows = cells.filter(function (m) { return !cellPast(day, m) && !rowAt(barberId, day.key, m) && !bookingAt(barberId, day.key, m); })
       .map(function (m) { return { barber_id: barberId, day: day.key, start_time: OF.fmtMinutes(m) }; });
     if (!rows.length) return;
     status.saving();
@@ -1378,13 +1607,13 @@
     if (res.error) { status.error('No se guardó. ' + errMsg(res.error)); await load('blocked'); return; }
     A.data.blocked = A.data.blocked.concat(res.data || []);
     turnosView();
-    status.ok('Día completo ocupado ✓');
+    status.ok('Día bloqueado ✓');
   }
 
   async function freeAll(day, barber) {
     const ok = await confirmDialog({
       title: '¿Liberar todo el día?',
-      text: 'Todos los horarios de ' + barber.name + ' del ' + OF.DIAS[day.dow] + ' ' + OF.ddmm(day.date) + ' vuelven a estar disponibles en la web.',
+      text: 'Los horarios bloqueados de ' + barber.name + ' del ' + OF.DIAS[day.dow] + ' ' + OF.ddmm(day.date) + ' vuelven a estar disponibles en la web. Los turnos reservados no cambian.',
       ok: 'Liberar', danger: false
     });
     if (!ok) return;
@@ -1394,6 +1623,22 @@
     A.data.blocked = A.data.blocked.filter(function (r) { return !(r.barber_id === barber.id && r.day === day.key); });
     turnosView();
     status.ok('Día liberado ✓');
+  }
+
+  /* Turnos nuevos al instante (Realtime): se recarga el mes y se avisa */
+  function watchBookings() {
+    if (!sb || A.live) return;
+    A.live = sb.channel('turnos-panel')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, function (p) {
+        const r = monthRange(turnosMonth());
+        const row = p.new && p.new.day ? p.new : p.old;
+        if (p.eventType === 'INSERT' && p.new && p.new.source !== 'admin') {
+          const d = dayInfo(p.new.day);
+          OF.toast('Turno nuevo: ' + p.new.client_name + ' · ' + OF.DIAS_CORTOS[d.dow] + ' ' + OF.ddmm(d.date) + ' ' + hhmm(p.new.start_time));
+        }
+        if (row && row.day >= r.from && row.day <= r.to) load('bookings');
+      })
+      .subscribe();
   }
 
   /* ========================================================================
